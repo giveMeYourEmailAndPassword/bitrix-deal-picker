@@ -1327,6 +1327,14 @@ def _deliver_integration_outbox_item(item):
             )
             STATE_STORE.mark_outbox_delivered(item["id"], exc.payload)
             return "sent"
+        if item.get("kind") == "claim_event" and exc.status == 503 and error_code == "claim_mapping_pending":
+            # Preserve the signed event for repair without filling each worker
+            # tick with old claims waiting on a human-verified identity link.
+            STATE_STORE.mark_outbox_failed(
+                item["id"], "claim_mapping_pending",
+                base_delay_seconds=6 * 3600, maximum_delay_seconds=6 * 3600,
+            )
+            return "retried"
         if error_code == "replay_detected" or exc.retryable:
             # Every retry is signed with a fresh nonce.  A replay response is
             # therefore transient, while 5xx may mean Baza committed before

@@ -5098,6 +5098,36 @@ class TestBazaExtraClaimIntegration(TemporaryStateTestCase):
         self.assertIsNotNone(self.store.list_outbox()[0]["deliveredAt"])
         self.assertIsNone(self.store.list_outbox()[0]["deadLetterAt"])
 
+    def test_mapping_wait_preserves_claim_and_retries_the_exact_signed_payload(self):
+        self.add_taken_claim()
+        original = self.store.list_outbox()[0]
+        with (
+            patch.multiple(
+                app, CLAIM_EVENT_EXPORT_ENABLED=True, EXTRA_CLAIM_REQUESTS_ENABLED=False,
+                BAZA_CLAIM_EXPORT_FROM=None, BAZA_API_BASE_URL="https://baza.example.test",
+                BAZA_HMAC_KEY_ID="picker-v1", BAZA_HMAC_SECRET="s" * 32,
+            ),
+            patch.object(app, "baza_post", side_effect=[
+                app.BazaIntegrationHttpError(503, {"code": "claim_mapping_pending"}), {"ok": True}
+            ]) as send,
+        ):
+            self.assertEqual(app.flush_integration_outbox(limit=1)["retried"], 1)
+            delayed = self.store.list_outbox(delivered=False)[0]
+            self.assertEqual(delayed["lastError"], "claim_mapping_pending")
+            self.assertIsNone(delayed["deadLetterAt"])
+            self.assertGreaterEqual(
+                (datetime.fromisoformat(delayed["nextAttemptAt"]) -
+                 datetime.fromisoformat(delayed["updatedAt"])).total_seconds(),
+                6 * 3600,
+            )
+            self.assertEqual(app.flush_integration_outbox(limit=1)["sent"], 0)
+            self.assertEqual(send.call_count, 1)
+            with sqlite3.connect(self.store.db_path) as connection:
+                connection.execute("UPDATE integration_outbox SET next_attempt_at=? WHERE id=?",
+                                   ("2000-01-01T00:00:00+00:00", original["id"]))
+            self.assertEqual(app.flush_integration_outbox(limit=1)["sent"], 1)
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+
     def test_baza_credentials_alone_do_not_enable_outbox_delivery(self):
         self.add_taken_claim()
         with (
